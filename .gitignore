@@ -1,0 +1,6 @@
+/ford
+/fakeqq
+*.db
+*.db-shm
+*.db-wal
+/examples/files/
