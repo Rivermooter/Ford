@@ -3,9 +3,12 @@ package onebot_test
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/png"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,6 +19,7 @@ import (
 
 	runeproto "github.com/Rivermooter/Rune/runeproto"
 
+	"github.com/Rivermooter/Ford/adapter"
 	"github.com/Rivermooter/Ford/config"
 	"github.com/Rivermooter/Ford/files"
 	"github.com/Rivermooter/Ford/hub"
@@ -52,6 +56,7 @@ func write(t *testing.T, ctx context.Context, ws *websocket.Conn, v any) {
 	}
 }
 
+// 整条链：假 QQ —反向 WS→ ford-onebot（onebot.Adapter + adapter.Client）—WS→ Ford —WS→ bot。
 func TestOneBotRoundTrip(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -71,13 +76,56 @@ func TestOneBotRoundTrip(t *testing.T) {
 	fd := &files.Dir{Root: dir + "/files", Store: st}
 	h, _ := hub.New(&config.Config{}, st, fd, nil)
 	h.AddBot("meeting", "token-meeting-123", []config.Route{{Platform: "qq", Chats: []string{"group:*"}}})
+	if err := h.AddAdapter("qq", "token-adapter-qq", "qq", []string{"main"}); err != nil {
+		t.Fatal(err)
+	}
+	ford := httptest.NewServer(h.Handler())
+	defer ford.Close()
+	fordWS := "ws" + strings.TrimPrefix(ford.URL, "http")
+
+	// token 不对的接入端连不上，Run 直接返回
+	bad := &adapter.Client{URL: fordWS + "/v1/adapter", Token: "wrong-token-x", Platform: "qq"}
+	if err := bad.Run(ctx); !errors.Is(err, adapter.ErrAuth) {
+		t.Fatalf("token 不对应该返回 ErrAuth，得到 %v", err)
+	}
+	// 管不了的号也不行
+	bad = &adapter.Client{URL: fordWS + "/v1/adapter", Token: "token-adapter-qq", Platform: "qq", Accounts: []string{"other"}}
+	if err := bad.Run(ctx); !errors.Is(err, adapter.ErrAuth) {
+		t.Fatalf("别的号应该返回 ErrAuth，得到 %v", err)
+	}
+
+	// QQ 接入端：等 OneBot 连上来，再连 Ford
+	senders := map[string]*onebot.Adapter{}
+	client := &adapter.Client{URL: fordWS + "/v1/adapter", Token: "token-adapter-qq", Platform: "qq",
+		Sender: adapter.SenderFunc(func(ctx context.Context, p runeproto.SendMessageParams) (string, error) {
+			return senders[p.Account].Send(ctx, p)
+		})}
+	ob := &onebot.Adapter{
+		Account: "main", SelfID: "20000", Token: "ob-secret",
+		Conv: &onebot.Converter{Account: "main", SelfID: "20000", Upload: client.Upload},
+		Push: func(ctx context.Context, m runeproto.Message) error {
+			_, err := client.Push(ctx, m)
+			return err
+		},
+		Download: client.Download,
+	}
+	senders["main"] = ob
+	actx, stopAdapter := context.WithCancel(ctx)
+	adapterDone := make(chan struct{})
+	go func() { client.Run(actx); close(adapterDone) }()
+	for len(client.AcceptedAccounts()) == 0 {
+		select {
+		case <-ctx.Done():
+			t.Fatal("接入端没连上 Ford")
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	if got := client.AcceptedAccounts(); len(got) != 1 || got[0] != "main" {
+		t.Fatalf("Ford 认下的号不对: %v", got)
+	}
 
 	mux := http.NewServeMux()
-	mux.Handle("/", h.Handler())
-	mux.Handle("/onebot/main", &onebot.Adapter{
-		Account: "main", SelfID: "20000", Token: "ob-secret", Hub: h,
-		Conv: &onebot.Converter{Account: "main", SelfID: "20000", Files: fd, Store: st},
-	})
+	mux.Handle("/onebot/main", ob)
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
@@ -120,7 +168,7 @@ func TestOneBotRoundTrip(t *testing.T) {
 	})
 
 	// bot 连上来收
-	bot, _, err := websocket.Dial(ctx, wsURL+"/v1/ws", nil)
+	bot, _, err := websocket.Dial(ctx, fordWS+"/v1/ws", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,6 +205,29 @@ func TestOneBotRoundTrip(t *testing.T) {
 	if second.Raw != nil {
 		t.Fatal("推给 bot 的消息不该带 raw")
 	}
+	if stored, _ := st.Message(ctx, second.ID); stored.ReplyToMessageID != "111" || len(stored.Raw) == 0 {
+		t.Fatalf("库里应该留着平台的引用 id 和原始事件: %+v", stored)
+	}
+
+	// 接入端重推同一条（比如断线重连后）：Ford 认出来，不再存
+	again, err := client.Push(ctx, runeproto.Message{Account: "main", ChatType: "group", ChatID: "100", MessageID: "111",
+		SenderID: "10001", Parts: []runeproto.Part{{Type: runeproto.PartText, Text: "第一条"}}})
+	if err != nil || !again.Duplicate || again.ID != first.ID {
+		t.Fatalf("重推应该返回原来的 id: %+v %v", again, err)
+	}
+	// 推别的号、推别人的文件都不行
+	if _, err := client.Push(ctx, runeproto.Message{Account: "other", ChatType: "group", ChatID: "100", MessageID: "x1"}); runeproto.AsError(err).Code != hub.CodeForbidden {
+		t.Fatalf("别的号应该被拒: %v", err)
+	}
+	botFile := uploadAsBot(t, ford.URL, "token-meeting-123")
+	if _, err := client.Push(ctx, runeproto.Message{Account: "main", ChatType: "group", ChatID: "100", MessageID: "x2",
+		Parts: []runeproto.Part{{Type: runeproto.PartImage, File: &runeproto.File{ID: botFile}}}}); runeproto.AsError(err).Code != hub.CodeForbidden {
+		t.Fatalf("不是接入端上传的文件应该被拒: %v", err)
+	}
+	// 没发给它的文件，接入端也取不到
+	if _, err := client.Download(ctx, botFile); err == nil {
+		t.Fatal("接入端不该取到 bot 自己的文件")
+	}
 
 	// bot 回复，带一张它收到的图
 	act, _ := runeproto.ActionFrame("r1", runeproto.ActionSendMessage, runeproto.SendMessageParams{
@@ -165,6 +236,7 @@ func TestOneBotRoundTrip(t *testing.T) {
 			{Type: runeproto.PartMention, UserID: "10001"},
 			{Type: runeproto.PartText, Text: " 收到"},
 			{Type: runeproto.PartImage, File: &runeproto.File{ID: second.Parts[2].File.ID}},
+			{Type: runeproto.PartImage, File: &runeproto.File{ID: botFile}},
 		},
 	})
 	write(t, ctx, bot, act)
@@ -179,12 +251,13 @@ func TestOneBotRoundTrip(t *testing.T) {
 		Echo string `json:"echo"`
 	}
 	read(t, ctx, qq, &call)
-	if call.Action != "send_group_msg" || call.Params.GroupID != 100 || len(call.Params.Message) != 4 {
+	if call.Action != "send_group_msg" || call.Params.GroupID != 100 || len(call.Params.Message) != 5 {
 		t.Fatalf("调用不对: %+v", call)
 	}
 	segs := call.Params.Message
 	if segs[0].Type != "reply" || segs[0].Str("id") != "112" || segs[1].Str("qq") != "10001" ||
-		segs[3].Type != "image" || !strings.HasPrefix(segs[3].Str("file"), "base64://") {
+		segs[3].Type != "image" || !strings.HasPrefix(segs[3].Str("file"), "base64://") ||
+		segs[4].Type != "image" || segs[4].Str("file") != "base64://"+base64.StdEncoding.EncodeToString(img.Bytes()) {
 		t.Fatalf("消息段不对: %+v", segs)
 	}
 	write(t, ctx, qq, map[string]any{"status": "ok", "retcode": 0, "data": map[string]any{"message_id": 555}, "echo": call.Echo})
@@ -222,4 +295,47 @@ func TestOneBotRoundTrip(t *testing.T) {
 	if f.OK || f.Code != hub.CodeOffline {
 		t.Fatalf("应该是离线: %+v", f)
 	}
+
+	// 接入端自己断开：Ford 直接回离线
+	stopAdapter()
+	<-adapterDone
+	time.Sleep(100 * time.Millisecond)
+	act, _ = runeproto.ActionFrame("r4", runeproto.ActionSendMessage, runeproto.SendMessageParams{
+		Platform: "qq", Account: "main", ChatType: "group", ChatID: "100", Parts: []runeproto.Part{{Type: runeproto.PartText, Text: "z"}},
+	})
+	write(t, ctx, bot, act)
+	f = runeproto.Frame{}
+	read(t, ctx, bot, &f)
+	if f.OK || f.Code != hub.CodeOffline {
+		t.Fatalf("接入端断开后应该是离线: %+v", f)
+	}
+}
+
+// uploadAsBot 以 bot 的身份传一张图，返回文件 id。
+func uploadAsBot(t *testing.T, base, token string) string {
+	t.Helper()
+	var img bytes.Buffer
+	png.Encode(&img, image.NewRGBA(image.Rect(0, 0, 4, 5)))
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	mw.WriteField("kind", "image")
+	w, _ := mw.CreateFormFile("file", "a.png")
+	w.Write(img.Bytes())
+	mw.Close()
+	req, _ := http.NewRequest(http.MethodPost, base+"/v1/files", &body)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Data runeproto.File `json:"data"`
+	}
+	json.NewDecoder(resp.Body).Decode(&out)
+	if out.Data.ID == "" {
+		t.Fatalf("上传失败: %s", resp.Status)
+	}
+	return out.Data.ID
 }

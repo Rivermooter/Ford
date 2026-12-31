@@ -3,13 +3,13 @@ module github.com/Rivermooter/Ford
 go 1.26.0
 
 require (
-	github.com/Rivermooter/Rune v0.0.0-20261230172234-3b78d204c1af
+	github.com/Rivermooter/Rune v0.0.0-20261231042007-40e96586f551
+	github.com/coder/websocket v1.8.17
 	gopkg.in/yaml.v3 v3.0.1
 	modernc.org/sqlite v1.64.0
 )
 
 require (
-	github.com/coder/websocket v1.8.17 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect

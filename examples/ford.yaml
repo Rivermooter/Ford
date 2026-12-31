@@ -1,18 +1,17 @@
 # ford -config examples/ford.yaml
-listen: 127.0.0.1:8765        # 对外开放时放到反向代理（nginx、Caddy）后面，加上 TLS
+listen: 127.0.0.1:8765        # 接入端在别的机器上时，放到反向代理（nginx、Caddy）后面，加上 TLS
 db: ford.db                   # 相对路径按配置文件所在目录算
 files: files
 # replay_days: 7              # bot 断线多久以内回来还能补推
 # keep_days: 30               # 消息和文件留多久，填 -1 表示一直留
 # max_file_mb: 100
 
-# QQ 号：NapCat、Lagrange 等 OneBot v11 实现用“反向 WebSocket”连到这里
-onebot:
-  - account: main             # 在 Rune 里这个号叫什么，bot 发消息时填它
-    self_id: "20000"          # 可选：机器人的 QQ 号，连上来的号不对就拒绝
-    # path: /onebot/main      # 默认 /onebot/<account>
-    token_env: ONEBOT_TOKEN   # 可选：和 OneBot 那边设的 access_token 一样
-    # allow_local_files: true # OneBot 和 Ford 在同一台机器、图片只给本地路径时打开
+# 接入端：每个平台一个独立的小程序，装在哪台机器都行，用 WebSocket 连到 /v1/adapter
+adapters:
+  - name: qq                  # 接入端的名字
+    token_env: QQ_ADAPTER_TOKEN   # ford-onebot 那边 ford.token_env 指向的值要和这个一样
+    platform: qq
+    accounts: [main]          # 它管的号，名字由你定，bot 发消息时填这个
 
 # bot：每个 bot 一个 token，只收到自己路由里的消息，也只能往这些聊天发
 bots:
@@ -27,3 +26,6 @@ bots:
     token_env: MEETING_TOKEN
     routes:
       - chats: ["group:*"]    # 所有平台、所有号的所有群
+      # - platform: discord   # 只收某个 Discord 服务器（chat_parent）里的频道和帖子
+      #   parents: ["613425648685547541"]
+      #   chats: ["channel:*", "thread:*"]

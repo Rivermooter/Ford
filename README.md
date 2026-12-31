@@ -1,16 +1,19 @@
 # Ford
 
-Ford 是 [Rivermooter](https://github.com/Rivermooter/Rivermooter) 的消息中转平台。它一头接聊天平台（这一版是 QQ，通过 OneBot v11），一头用 [Rune 协议](https://github.com/Rivermooter/Rune) 接 bot（比如 [Warden](https://github.com/Rivermooter/Warden)）。
+Ford 是 [Rivermooter](https://github.com/Rivermooter/Rivermooter) 的消息中转平台，也就是主消息通道。它一头等各个平台的**接入端**连上来，一头用 [Rune 协议](https://github.com/Rivermooter/Rune) 接 bot（比如 [Warden](https://github.com/Rivermooter/Warden)）。
 
 ```
-QQ ── NapCat / Lagrange ──反向 WebSocket──▶ Ford ◀──Rune（WebSocket + HTTP）── Warden bot
-                                             │
-                                          SQLite + 文件目录
+QQ ── NapCat ──▶ ford-onebot ─┐
+微信 ─────────▶ 微信接入端 ───┼─WS /v1/adapter─▶ Ford ◀─WS /v1/ws─ Warden bot
+Discord ──────▶ Discord 接入端┘                   │
+                                              SQLite + 文件目录
 ```
+
+接入端是单独的小程序，装在哪台机器都行，只要能连到 Ford。它只做两件事：把平台上收到的消息推给 Ford，按 Ford 的要求把消息发到平台上。这一版带了 QQ 的接入端 `ford-onebot`；写别的平台的接入端用 `adapter` 包，接口见 Rune 规范的“接入端接口”一节。
 
 Ford 负责的事：
 
-- **统一格式**：各平台的消息都换成 Rune 的扁平消息，图片、语音、视频、文件先下载存进 Ford，bot 拿文件 id 去取。
+- **统一格式**：各平台的消息都是 Rune 的扁平消息，图片、语音、视频、文件由接入端传进 Ford，bot 拿文件 id 去取。
 - **存全量**：每条消息连同平台原始数据都存下来；推给 bot 时去掉原始数据。
 - **不丢消息**：每个 bot 有自己的序号（seq）。bot 断线重连时报上最后确认的 seq，Ford 从下一条开始补推；保留期默认 7 天。
 - **路由**：配置里写清每个 bot 收哪些号、哪些聊天的消息；bot 也只能往这些聊天发消息、查历史、取文件。
@@ -22,13 +25,17 @@ Ford 负责的事：
 
 ```sh
 go build -o ford ./cmd/ford
-export ONEBOT_TOKEN=换成你的 HELPER_TOKEN=换成至少8位的随机串 MEETING_TOKEN=另一个随机串
+go build -o ford-onebot ./cmd/ford-onebot
+export QQ_ADAPTER_TOKEN=至少8位的随机串 HELPER_TOKEN=另一个随机串 MEETING_TOKEN=再一个随机串
 ./ford -config examples/ford.yaml
+# QQ 接入端，可以在别的机器上跑，改 examples/onebot.yaml 里的 ford.url 即可
+export ONEBOT_TOKEN=和 NapCat 里设的一样
+./ford-onebot -config examples/onebot.yaml
 ```
 
 然后：
 
-1. 让 NapCat 或 Lagrange 用反向 WebSocket 连 `ws://127.0.0.1:8765/onebot/main`，见 [docs/onebot.md](docs/onebot.md)。
+1. 让 NapCat 或 Lagrange 用反向 WebSocket 连 `ws://127.0.0.1:8766/onebot/main`，见 [docs/onebot.md](docs/onebot.md)。
 2. Warden 的配置里 `ford.url` 填 `ws://127.0.0.1:8765/v1/ws`，`ford.token_env` 指向和 `HELPER_TOKEN` 一样的值。
 
 不想登录 QQ 时，用 `cmd/fakeqq` 在终端里假装群聊，见 [docs/onebot.md](docs/onebot.md#本地试)。
@@ -45,29 +52,32 @@ export ONEBOT_TOKEN=换成你的 HELPER_TOKEN=换成至少8位的随机串 MEETI
 | `replay_days` | 7 | bot 断线多久以内回来还能补推 |
 | `keep_days` | 30 | 消息和文件留多久，`-1` 表示一直留 |
 | `max_file_mb` | 100 | 单个文件上限 |
-| `onebot` | | QQ 号列表：`account`、`self_id`、`path`、`token_env`、`allow_local_files` |
+| `adapters` | | 接入端列表：`name`、`token_env`、`platform`、`accounts` |
 | `bots` | | bot 列表：`name`、`token_env`、`routes` |
 
-路由里的 `chats` 写法：`"*"`（全部）、`"group:*"`、`"private:*"`、`"group:123456"`。`platform` 和 `accounts` 不写表示不限。
+一个号只能归一个接入端管。路由里的 `chats` 写法：`"*"`（全部）、`"group:*"`、`"private:*"`、`"channel:*"`、`"thread:*"`、`"group:123456"`。`parents` 按 `chat_parent` 过滤（比如只收某个 Discord 服务器）。`platform`、`accounts`、`parents` 不写表示不限。
 
 token 不写在配置文件里，只写环境变量名。
 
-## 对 bot 提供的接口
+## 接口
 
-都在 Rune v0.1 里定义，这里列 Ford 的实现情况：
+都在 Rune v0.2 里定义，这里列 Ford 的实现情况：
 
-| 接口 | 说明 |
-| --- | --- |
-| `GET /v1/ws` | WebSocket：hello、ready、event、ack、ping/pong、action/result |
-| `POST /v1/files` | 上传文件（multipart，字段 `kind`、`file`），返回文件信息 |
-| `GET /v1/files/{id}` | 下载文件；加 `?meta=1` 只返回文件信息 |
-| `GET /healthz` | 健康检查 |
+| 接口 | 谁用 | 说明 |
+| --- | --- | --- |
+| `GET /v1/ws` | bot | WebSocket：hello、ready、event、ack、ping/pong、action/result |
+| `GET /v1/adapter` | 接入端 | WebSocket：hello（带 platform、accounts）、ready、event/result、action/result、ping/pong |
+| `POST /v1/files` | 两边 | 上传文件（multipart，字段 `kind`、`file`），返回文件信息 |
+| `GET /v1/files/{id}` | 两边 | 下载文件；加 `?meta=1` 只返回文件信息 |
+| `GET /healthz` | | 健康检查 |
 
-WebSocket 上的动作：`send_message`、`get_message`、`get_history`。
+bot 在 WebSocket 上的动作：`send_message`、`get_message`、`get_history`。Ford 发给接入端的动作只有 `send_message`。
 
-文件谁能取：上传者自己；Ford 推给过它的消息里带的文件；它的路由能看到的聊天里的文件。
+文件谁能取：上传者自己；bot 还能取 Ford 推给过它的消息里的文件、它的路由能看到的聊天里的文件；接入端还能取 Ford 让它发的消息里的文件（10 分钟内）。接入端推来的消息里只能带它自己上传的文件。
 
 ### 错误码
+
+错误码定义在 Rune 里（`runeproto.Code*`），接入端返回的码 Ford 原样交给 bot。
 
 | 码 | 意思 | 能不能重试 |
 | --- | --- | --- |
@@ -75,7 +85,7 @@ WebSocket 上的动作：`send_message`、`get_message`、`get_history`。
 | 10002 | 不认识的动作 | 否 |
 | 10003 | 不在路由里，没权限 | 否 |
 | 10004 | 消息或文件不存在 | 否 |
-| 20001 | 平台账号没连着 | 是 |
+| 20001 | 平台账号或接入端没连着 | 是 |
 | 20002 | Ford 内部错误 | 是 |
 | 20003 | 等平台回复超时 | 是 |
 | 30001 | 平台限流 | 是 |
@@ -86,7 +96,8 @@ WebSocket 上的动作：`send_message`、`get_message`、`get_history`。
 
 ## 这一版还没做
 
-- 只接了 QQ（OneBot v11）；别的平台按 `hub.Sender` 接口加一个适配器即可。
+- 接入端只写了 QQ（OneBot v11）；微信、Discord 等按 `adapter` 包再写一个小程序即可。
+- 接入端只能推新消息（message.created），撤回、编辑、通知还没定。
 - QQ 只收群消息和私聊，不收通知、好友请求、频道。
 - 不能往 QQ 发文件（图片、语音、视频可以）。
 - QQ 语音是 SILK 格式，没有转码，也还没有语音转文字。
@@ -103,12 +114,14 @@ go test -race ./...
 | 目录 | 内容 |
 | --- | --- |
 | `cmd/ford` | 主程序 |
+| `cmd/ford-onebot` | QQ 接入端 |
 | `cmd/fakeqq` | 假 QQ 客户端，本地调试用 |
 | `config` | 配置文件 |
 | `store` | SQLite：消息、每个 bot 的序号、文件、去重表 |
-| `files` | 文件下载、识别类型、读宽高、语音转码 |
-| `hub` | Rune 服务端：连接、补推、路由、动作、HTTP 文件接口 |
-| `onebot` | OneBot v11 适配器 |
+| `files` | 文件存储、识别类型、读宽高、语音转码 |
+| `hub` | Rune 服务端：bot 和接入端的连接、补推、路由、动作、HTTP 文件接口 |
+| `adapter` | 写接入端用的 Go 包：连 Ford、断线重连、推消息、传文件 |
+| `onebot` | OneBot v11 转换和收发，`ford-onebot` 用它 |
 
 ## 许可
 

@@ -12,12 +12,15 @@ import (
 	runeproto "github.com/Rivermooter/Rune/runeproto"
 
 	"github.com/Rivermooter/Ford/files"
+	"github.com/Rivermooter/Ford/store"
 )
 
-// Handler 返回 Ford 给 bot 用的 HTTP 接口：/v1/ws、/v1/files、/v1/files/{id}、/healthz。
+// Handler 返回 Ford 的 HTTP 接口：bot 用的 /v1/ws，接入端用的 /v1/adapter，
+// 两边都能用的 /v1/files、/v1/files/{id}，以及 /healthz。
 func (h *Hub) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/ws", h.ServeWS)
+	mux.HandleFunc("GET /v1/adapter", h.ServeAdapter)
 	mux.HandleFunc("POST /v1/files", h.upload)
 	mux.HandleFunc("GET /v1/files/{id}", h.download)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -45,18 +48,18 @@ func statusOf(e *Error) int {
 	}
 }
 
-func (h *Hub) authBot(w http.ResponseWriter, r *http.Request) string {
-	name := h.BotByToken(bearer(r.Header.Get("Authorization")))
-	if name == "" {
-		writeError(w, http.StatusUnauthorized, Errorf(CodeForbidden, "要带 Authorization: Bearer <bot 的 token>"))
+func (h *Hub) auth(w http.ResponseWriter, r *http.Request) (principal, bool) {
+	p, ok := h.principalByToken(bearer(r.Header.Get("Authorization")))
+	if !ok {
+		writeError(w, http.StatusUnauthorized, Errorf(CodeForbidden, "要带 Authorization: Bearer <bot 或接入端的 token>"))
 	}
-	return name
+	return p, ok
 }
 
 // upload 处理 POST /v1/files：multipart 表单，文件字段名 file；可选字段 kind（image voice video file）。
 func (h *Hub) upload(w http.ResponseWriter, r *http.Request) {
-	botName := h.authBot(w, r)
-	if botName == "" {
+	who, ok := h.auth(w, r)
+	if !ok {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, h.Files.Limit()+1<<20)
@@ -81,18 +84,18 @@ func (h *Hub) upload(w http.ResponseWriter, r *http.Request) {
 			kind = string(b)
 		case "file":
 			f, err := h.Files.Save(r.Context(), part, files.Meta{
-				Kind: kind, Name: part.FileName(), Mime: part.Header.Get("Content-Type"), Owner: botName,
+				Kind: kind, Name: part.FileName(), Mime: part.Header.Get("Content-Type"), Owner: who.owner(),
 			})
 			if errors.Is(err, files.ErrTooLarge) {
 				writeError(w, http.StatusRequestEntityTooLarge, Errorf(CodeBadParams, "文件超过上限"))
 				return
 			}
 			if err != nil {
-				h.Logger.Error("存上传的文件失败", "bot", botName, "err", err)
+				h.Logger.Error("存上传的文件失败", "by", who.owner(), "err", err)
 				writeError(w, http.StatusInternalServerError, Errorf(CodeInternal, "存文件失败"))
 				return
 			}
-			h.Logger.Info("bot 上传了文件", "bot", botName, "file", f.ID, "mime", f.Mime, "size", f.Size)
+			h.Logger.Info("收到上传的文件", "by", who.owner(), "file", f.ID, "mime", f.Mime, "size", f.Size)
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "code": 0, "data": f})
 			return
@@ -103,11 +106,17 @@ func (h *Hub) upload(w http.ResponseWriter, r *http.Request) {
 
 // download 处理 GET /v1/files/{id}：返回原件；?meta=1 只返回 file 对象。
 func (h *Hub) download(w http.ResponseWriter, r *http.Request) {
-	botName := h.authBot(w, r)
-	if botName == "" {
+	who, ok := h.auth(w, r)
+	if !ok {
 		return
 	}
-	rec, err := h.canReadFile(r.Context(), botName, r.PathValue("id"))
+	var rec store.FileRecord
+	var err error
+	if who.adapter != nil {
+		rec, err = h.adapterCanReadFile(r.Context(), who.adapter, r.PathValue("id"))
+	} else {
+		rec, err = h.canReadFile(r.Context(), who.bot, r.PathValue("id"))
+	}
 	if err != nil {
 		e := AsError(err)
 		writeError(w, statusOf(e), e)

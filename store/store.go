@@ -23,10 +23,12 @@ CREATE TABLE IF NOT EXISTS messages (
 	account      TEXT NOT NULL,
 	chat_type    TEXT NOT NULL,
 	chat_id      TEXT NOT NULL,
+	chat_parent  TEXT NOT NULL DEFAULT '',
 	sender_id    TEXT NOT NULL,
 	sender_name  TEXT NOT NULL DEFAULT '',
 	message_id   TEXT NOT NULL,
 	reply_to     TEXT NOT NULL DEFAULT '',
+	reply_to_mid TEXT NOT NULL DEFAULT '',
 	mentions     TEXT NOT NULL DEFAULT '[]',
 	mentioned_me INTEGER NOT NULL DEFAULT 0,
 	text         TEXT NOT NULL DEFAULT '',
@@ -104,6 +106,20 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("建表失败: %w", err)
 	}
+	// v0.1 建的库没有这两列，补上
+	for _, col := range []string{"chat_parent", "reply_to_mid"} {
+		var n int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name = ?`, col).Scan(&n); err != nil {
+			db.Close()
+			return nil, err
+		}
+		if n == 0 {
+			if _, err := db.Exec(`ALTER TABLE messages ADD COLUMN ` + col + ` TEXT NOT NULL DEFAULT ''`); err != nil {
+				db.Close()
+				return nil, fmt.Errorf("加列 %s 失败: %w", col, err)
+			}
+		}
+	}
 	return &Store{db: db}, nil
 }
 
@@ -130,11 +146,11 @@ func (s *Store) AddMessage(ctx context.Context, m runeproto.Message, outgoing bo
 	}
 	ts := now()
 	res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO messages
-		(id, type, time, platform, account, chat_type, chat_id, sender_id, sender_name, message_id,
-		 reply_to, mentions, mentioned_me, text, parts, raw, outgoing, created_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		m.ID, m.Type, m.Time, m.Platform, m.Account, m.ChatType, m.ChatID, m.SenderID, m.SenderName, m.MessageID,
-		m.ReplyTo, string(mentions), m.MentionedMe, m.Text, string(parts), raw, outgoing, ts)
+		(id, type, time, platform, account, chat_type, chat_id, chat_parent, sender_id, sender_name, message_id,
+		 reply_to, reply_to_mid, mentions, mentioned_me, text, parts, raw, outgoing, created_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		m.ID, m.Type, m.Time, m.Platform, m.Account, m.ChatType, m.ChatID, m.ChatParent, m.SenderID, m.SenderName, m.MessageID,
+		m.ReplyTo, m.ReplyToMessageID, string(mentions), m.MentionedMe, m.Text, string(parts), raw, outgoing, ts)
 	if err != nil {
 		return false, nil, err
 	}
@@ -189,8 +205,8 @@ func nonNilParts(p []runeproto.Part) []runeproto.Part {
 	return p
 }
 
-const msgCols = `id, type, time, platform, account, chat_type, chat_id, sender_id, sender_name, message_id,
-	reply_to, mentions, mentioned_me, text, parts, raw`
+const msgCols = `id, type, time, platform, account, chat_type, chat_id, chat_parent, sender_id, sender_name, message_id,
+	reply_to, reply_to_mid, mentions, mentioned_me, text, parts, raw`
 
 type scanner interface{ Scan(...any) error }
 
@@ -198,8 +214,8 @@ func scanMessage(r scanner) (runeproto.Message, error) {
 	var m runeproto.Message
 	var mentions, parts string
 	var raw sql.NullString
-	err := r.Scan(&m.ID, &m.Type, &m.Time, &m.Platform, &m.Account, &m.ChatType, &m.ChatID, &m.SenderID,
-		&m.SenderName, &m.MessageID, &m.ReplyTo, &mentions, &m.MentionedMe, &m.Text, &parts, &raw)
+	err := r.Scan(&m.ID, &m.Type, &m.Time, &m.Platform, &m.Account, &m.ChatType, &m.ChatID, &m.ChatParent, &m.SenderID,
+		&m.SenderName, &m.MessageID, &m.ReplyTo, &m.ReplyToMessageID, &mentions, &m.MentionedMe, &m.Text, &parts, &raw)
 	if err != nil {
 		return m, err
 	}
@@ -239,12 +255,25 @@ func (s *Store) FindByPlatformID(ctx context.Context, platform, account, chatTyp
 
 // Chat 是一个聊天的完整定位。
 type Chat struct {
-	Platform, Account, ChatType, ChatID string
+	Platform, Account, ChatType, ChatID, ChatParent string
+}
+
+// ChatParent 返回这个聊天最近一条消息里的 chat_parent，没有记录时返回空。
+func (s *Store) ChatParent(ctx context.Context, platform, account, chatType, chatID string) (string, error) {
+	var p string
+	err := s.db.QueryRowContext(ctx, `SELECT chat_parent FROM messages
+		WHERE platform = ? AND account = ? AND chat_type = ? AND chat_id = ? AND chat_parent != ''
+		ORDER BY id DESC LIMIT 1`, platform, account, chatType, chatID).Scan(&p)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return p, err
 }
 
 // ChatsByID 列出 chat_id 等于给定值的所有聊天（不同平台、不同号可能撞 id）。
 func (s *Store) ChatsByID(ctx context.Context, chatID string) ([]Chat, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT platform, account, chat_type, chat_id FROM messages WHERE chat_id = ?`, chatID)
+	rows, err := s.db.QueryContext(ctx, `SELECT platform, account, chat_type, chat_id, MAX(chat_parent)
+		FROM messages WHERE chat_id = ? GROUP BY platform, account, chat_type, chat_id`, chatID)
 	if err != nil {
 		return nil, err
 	}
@@ -252,7 +281,7 @@ func (s *Store) ChatsByID(ctx context.Context, chatID string) ([]Chat, error) {
 	var out []Chat
 	for rows.Next() {
 		var c Chat
-		if err := rows.Scan(&c.Platform, &c.Account, &c.ChatType, &c.ChatID); err != nil {
+		if err := rows.Scan(&c.Platform, &c.Account, &c.ChatType, &c.ChatID, &c.ChatParent); err != nil {
 			return nil, err
 		}
 		out = append(out, c)
@@ -321,8 +350,8 @@ func (s *Store) Events(ctx context.Context, bot string, fromSeq int64, limit int
 		var mentions, parts string
 		var raw sql.NullString
 		m := &e.Message
-		if err := rows.Scan(&e.Seq, &m.ID, &m.Type, &m.Time, &m.Platform, &m.Account, &m.ChatType, &m.ChatID,
-			&m.SenderID, &m.SenderName, &m.MessageID, &m.ReplyTo, &mentions, &m.MentionedMe, &m.Text, &parts, &raw); err != nil {
+		if err := rows.Scan(&e.Seq, &m.ID, &m.Type, &m.Time, &m.Platform, &m.Account, &m.ChatType, &m.ChatID, &m.ChatParent,
+			&m.SenderID, &m.SenderName, &m.MessageID, &m.ReplyTo, &m.ReplyToMessageID, &mentions, &m.MentionedMe, &m.Text, &parts, &raw); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(mentions), &m.Mentions)
@@ -405,7 +434,7 @@ func (s *Store) SaveAction(ctx context.Context, bot, echo string, result json.Ra
 type FileRecord struct {
 	runeproto.File
 	Path    string
-	Owner   string // 上传它的 bot；平台收到的文件为空
+	Owner   string // 上传它的 bot 名，或接入端的 "adapter:<名字>"
 	MsgID   string
 	Created int64
 }

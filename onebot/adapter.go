@@ -7,9 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,20 +18,23 @@ import (
 
 	"github.com/coder/websocket"
 
-	"github.com/Rivermooter/Ford/hub"
-	"github.com/Rivermooter/Ford/store"
+	runeproto "github.com/Rivermooter/Rune/runeproto"
 )
 
 func b64(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
 
-// Adapter 是一个 QQ 号：等 OneBot 实现用反向 WebSocket（Universal）连上来。
+// Adapter 是一个 QQ 号：等 OneBot 实现（NapCat、Lagrange 等）用反向 WebSocket（Universal）连上来，
+// 收到的消息交给 Push（通常是 adapter.Client.Push），Send 把 Ford 要发的消息发到 QQ。
 type Adapter struct {
 	Account string
 	SelfID  string // 为空则不检查
 	Token   string // access_token，为空则不检查
-	Hub     *hub.Hub
 	Conv    *Converter
-	Logger  *slog.Logger
+	// Push 把一条收到的消息交给 Ford，存好才返回。
+	Push func(ctx context.Context, m runeproto.Message) error
+	// Download 按 file id 取 Ford 上的文件，发图片、语音、视频时用。
+	Download func(ctx context.Context, id string) (io.ReadCloser, error)
+	Logger   *slog.Logger
 
 	mu   sync.Mutex
 	cur  *obConn
@@ -113,18 +116,16 @@ func (a *Adapter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	a.cur = c
 	a.mu.Unlock()
-	a.Hub.Register(Platform, a.Account, a)
 	a.logger().Info("QQ 号连上了", "account", a.Account, "self_id", c.selfID)
 	defer func() {
 		a.mu.Lock()
 		if a.cur == c {
 			a.cur = nil
-			a.Hub.Register(Platform, a.Account, nil)
 		}
 		a.mu.Unlock()
 	}()
 
-	// 事件排队按顺序处理（要下载图片，可能慢），读循环不被卡住，API 的回复能及时收到
+	// 事件排队按顺序处理（要下载图片、等 Ford 存好，可能慢），读循环不被卡住，API 的回复能及时收到
 	queue := make(chan []byte, 1024)
 	go a.process(ctx, c, queue)
 	go c.keepalive(ctx)
@@ -243,8 +244,8 @@ func (a *Adapter) handleEvent(ctx context.Context, c *obConn, b []byte) {
 	if !ok {
 		return
 	}
-	if _, err := a.Hub.Ingest(ctx, m); err != nil {
-		a.logger().Error("存消息失败", "account", a.Account, "err", err)
+	if err := a.Push(ctx, m); err != nil {
+		a.logger().Error("交给 Ford 失败", "account", a.Account, "message_id", m.MessageID, "err", err)
 	}
 }
 
@@ -254,7 +255,7 @@ func (a *Adapter) call(ctx context.Context, action string, params any) (apiResp,
 	c := a.cur
 	a.mu.Unlock()
 	if c == nil {
-		return apiResp{}, hub.Errorf(hub.CodeOffline, "QQ 号 %s 现在没连着 Ford", a.Account)
+		return apiResp{}, runeproto.Errorf(runeproto.CodeOffline, "QQ 号 %s 的 OneBot 现在没连上来", a.Account)
 	}
 	echo := "ford-" + strconv.FormatInt(a.echo.Add(1), 10)
 	ch := make(chan apiResp, 1)
@@ -269,31 +270,41 @@ func (a *Adapter) call(ctx context.Context, action string, params any) (apiResp,
 	err = c.ws.Write(ctx, websocket.MessageText, b)
 	c.wmu.Unlock()
 	if err != nil {
-		return apiResp{}, hub.Errorf(hub.CodeOffline, "发给 OneBot 失败: %v", err)
+		return apiResp{}, runeproto.Errorf(runeproto.CodeOffline, "发给 OneBot 失败: %v", err)
 	}
 	select {
 	case r := <-ch:
 		return r, nil
 	case <-ctx.Done():
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return apiResp{}, hub.Errorf(hub.CodeTimeout, "等 OneBot 回复超时")
+			return apiResp{}, runeproto.Errorf(runeproto.CodeTimeout, "等 OneBot 回复超时")
 		}
 		return apiResp{}, ctx.Err()
 	}
 }
 
-// Send 实现 hub.Sender：发群消息或私聊消息。
-func (a *Adapter) Send(ctx context.Context, m hub.OutMessage) (string, error) {
+// Send 实现 adapter.Sender：发群消息或私聊消息。
+func (a *Adapter) Send(ctx context.Context, m runeproto.SendMessageParams) (string, error) {
 	target, err := strconv.ParseInt(m.ChatID, 10, 64)
 	if err != nil {
-		return "", hub.Errorf(hub.CodeBadParams, "QQ 的 chat_id 应该是数字，收到 %q", m.ChatID)
+		return "", runeproto.Errorf(runeproto.CodeBadParams, "QQ 的 chat_id 应该是数字，收到 %q", m.ChatID)
 	}
-	segs, err := toSegments(m, a.Account, func(rec store.FileRecord) ([]byte, error) { return os.ReadFile(rec.Path) })
+	segs, err := toSegments(m, a.Account, func(id string) ([]byte, error) {
+		if a.Download == nil {
+			return nil, errors.New("没有配置下载")
+		}
+		r, err := a.Download(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		defer r.Close()
+		return io.ReadAll(io.LimitReader(r, 64<<20))
+	})
 	if err != nil {
 		return "", err
 	}
 	if len(segs) == 0 {
-		return "", hub.Errorf(hub.CodeBadParams, "没有能发的内容")
+		return "", runeproto.Errorf(runeproto.CodeBadParams, "没有能发的内容")
 	}
 	var action string
 	params := map[string]any{"message": segs}
@@ -303,7 +314,7 @@ func (a *Adapter) Send(ctx context.Context, m hub.OutMessage) (string, error) {
 	case "private":
 		action, params["user_id"] = "send_private_msg", target
 	default:
-		return "", hub.Errorf(hub.CodeUnsupported, "QQ 这边只支持 group 和 private")
+		return "", runeproto.Errorf(runeproto.CodeUnsupported, "QQ 这边只支持 group 和 private")
 	}
 	resp, err := a.call(ctx, action, params)
 	if err != nil {
@@ -330,8 +341,8 @@ func platformError(r apiResp) error {
 	msg = fmt.Sprintf("OneBot 返回 %d %s", r.Retcode, msg)
 	switch r.Retcode {
 	case 1404:
-		return hub.Errorf(hub.CodeUnsupported, "%s", msg)
+		return runeproto.Errorf(runeproto.CodeUnsupported, "%s", msg)
 	default:
-		return hub.Errorf(hub.CodeRejected, "%s", msg)
+		return runeproto.Errorf(runeproto.CodeRejected, "%s", msg)
 	}
 }

@@ -13,26 +13,25 @@ import (
 
 // Config 是整个 Ford 的配置。
 type Config struct {
-	Listen     string   `yaml:"listen"`      // 默认 127.0.0.1:8765
-	DB         string   `yaml:"db"`          // 默认 ford.db
-	Files      string   `yaml:"files"`       // 文件目录，默认 files
-	ReplayDays int      `yaml:"replay_days"` // 补推保留几天，默认 7
-	KeepDays   int      `yaml:"keep_days"`   // 消息和文件保留几天，默认 30；填 -1 表示一直留
-	MaxFileMB  int      `yaml:"max_file_mb"` // 单个文件上限，默认 100
-	OneBot     []OneBot `yaml:"onebot"`
-	Bots       []Bot    `yaml:"bots"`
+	Listen     string    `yaml:"listen"`      // 默认 127.0.0.1:8765
+	DB         string    `yaml:"db"`          // 默认 ford.db
+	Files      string    `yaml:"files"`       // 文件目录，默认 files
+	ReplayDays int       `yaml:"replay_days"` // 补推保留几天，默认 7
+	KeepDays   int       `yaml:"keep_days"`   // 消息和文件保留几天，默认 30；填 -1 表示一直留
+	MaxFileMB  int       `yaml:"max_file_mb"` // 单个文件上限，默认 100
+	Adapters   []Adapter `yaml:"adapters"`
+	Bots       []Bot     `yaml:"bots"`
 
 	dir string
 }
 
-// OneBot 是一个 QQ 号：NapCat、Lagrange 等 OneBot v11 实现用反向 WebSocket 连上来。
-type OneBot struct {
-	Account  string `yaml:"account"`   // Rune 里这个号的名字，如 qq-main
-	SelfID   string `yaml:"self_id"`   // 可选：QQ 号，连上来的号不对就拒绝
-	Path     string `yaml:"path"`      // 反向 WebSocket 路径，默认 /onebot/<account>
-	TokenEnv string `yaml:"token_env"` // 可选：access_token 所在的环境变量
-	// AllowLocalFiles 允许读 OneBot 给的 file:// 本地路径（Ford 和 NapCat 在同一台机器、共享目录时才有用）。
-	AllowLocalFiles bool `yaml:"allow_local_files"`
+// Adapter 是一个接入端：独立的小程序，装在哪台机器都行，用 WebSocket 连 Ford 的 /v1/adapter。
+// 它把平台消息推给 Ford，再替 Ford 把消息发回平台。
+type Adapter struct {
+	Name     string   `yaml:"name"`
+	TokenEnv string   `yaml:"token_env"`
+	Platform string   `yaml:"platform"` // qq、wechat、discord……
+	Accounts []string `yaml:"accounts"` // 它可以管的号，名字由你定，bot 发消息时填这个
 }
 
 // Bot 是一个连到 Ford 的 Warden。
@@ -44,11 +43,13 @@ type Bot struct {
 
 // Route 决定这个 bot 收哪些消息、能往哪里发。
 //
-// Accounts 为空表示所有号；Chats 为空表示这些号的所有聊天。
-// Chats 的写法：group:123456、private:10001、group:*、private:*、*。
+// Accounts 为空表示所有号；Parents 为空表示不看上一层空间；Chats 为空表示这些号的所有聊天。
+// Chats 的写法：group:123456、private:10001、channel:*、thread:*、*。
+// Parents 写 chat_parent 的值，比如只收某个 Discord 服务器：parents: ["613425648685547541"]。
 type Route struct {
 	Platform string   `yaml:"platform"` // 默认所有平台
 	Accounts []string `yaml:"accounts"`
+	Parents  []string `yaml:"parents"`
 	Chats    []string `yaml:"chats"`
 }
 
@@ -93,11 +94,6 @@ func (c *Config) Defaults() {
 	if c.MaxFileMB <= 0 {
 		c.MaxFileMB = 100
 	}
-	for i := range c.OneBot {
-		if c.OneBot[i].Path == "" {
-			c.OneBot[i].Path = "/onebot/" + c.OneBot[i].Account
-		}
-	}
 }
 
 // Path 把相对路径换成相对配置文件所在目录的路径。
@@ -111,23 +107,32 @@ func (c *Config) Path(p string) string {
 // Validate 检查配置有没有写错。
 func (c *Config) Validate() error {
 	var errs []error
-	accounts := map[string]bool{}
-	paths := map[string]bool{}
-	for _, o := range c.OneBot {
+	accounts := map[string]bool{} // platform/account
+	tokens := map[string]string{}
+	anames := map[string]bool{}
+	for _, a := range c.Adapters {
 		switch {
-		case o.Account == "":
-			errs = append(errs, errors.New("onebot: 每个号都要写 account"))
-		case accounts[o.Account]:
-			errs = append(errs, fmt.Errorf("onebot: account %q 重复", o.Account))
+		case a.Name == "":
+			errs = append(errs, errors.New("adapters: 每个接入端都要写 name"))
+		case anames[a.Name]:
+			errs = append(errs, fmt.Errorf("adapters: name %q 重复", a.Name))
 		}
-		accounts[o.Account] = true
-		if !strings.HasPrefix(o.Path, "/") || strings.HasPrefix(o.Path, "/v1/") {
-			errs = append(errs, fmt.Errorf("onebot %s: path %q 要以 / 开头，且不能在 /v1/ 下", o.Account, o.Path))
+		anames[a.Name] = true
+		if a.TokenEnv == "" {
+			errs = append(errs, fmt.Errorf("接入端 %s: 要写 token_env", a.Name))
+		} else {
+			tokens[a.TokenEnv] = "接入端 " + a.Name
 		}
-		if paths[o.Path] {
-			errs = append(errs, fmt.Errorf("onebot %s: path %q 重复", o.Account, o.Path))
+		if a.Platform == "" || len(a.Accounts) == 0 {
+			errs = append(errs, fmt.Errorf("接入端 %s: 要写 platform 和 accounts", a.Name))
 		}
-		paths[o.Path] = true
+		for _, acc := range a.Accounts {
+			key := a.Platform + "/" + acc
+			if accounts[key] {
+				errs = append(errs, fmt.Errorf("接入端 %s: %s 号 %q 已经归别的接入端管了", a.Name, a.Platform, acc))
+			}
+			accounts[key] = true
+		}
 	}
 	names := map[string]bool{}
 	for _, b := range c.Bots {
@@ -138,13 +143,18 @@ func (c *Config) Validate() error {
 			errs = append(errs, fmt.Errorf("bots: name %q 重复", b.Name))
 		}
 		names[b.Name] = true
+		if strings.Contains(b.Name, ":") {
+			errs = append(errs, fmt.Errorf("bot %s: name 里不能有冒号", b.Name))
+		}
 		if b.TokenEnv == "" {
 			errs = append(errs, fmt.Errorf("bot %s: 要写 token_env", b.Name))
+		} else if other, dup := tokens[b.TokenEnv]; dup {
+			errs = append(errs, fmt.Errorf("bot %s 和%s用了同一个 token_env", b.Name, other))
 		}
 		for _, r := range b.Routes {
 			for _, a := range r.Accounts {
-				if len(c.OneBot) > 0 && !accounts[a] {
-					errs = append(errs, fmt.Errorf("bot %s: 路由里的号 %q 没有配置", b.Name, a))
+				if len(c.Adapters) > 0 && !hasAccount(accounts, r.Platform, a) {
+					errs = append(errs, fmt.Errorf("bot %s: 路由里的号 %q 没有哪个接入端管", b.Name, a))
 				}
 			}
 			for _, ch := range r.Chats {
@@ -157,6 +167,16 @@ func (c *Config) Validate() error {
 	return errors.Join(errs...)
 }
 
+func hasAccount(accounts map[string]bool, platform, account string) bool {
+	for key := range accounts {
+		p, a, _ := strings.Cut(key, "/")
+		if a == account && (platform == "" || platform == p) {
+			return true
+		}
+	}
+	return false
+}
+
 // ParseChat 解析 group:123、private:*、* 这样的写法，返回聊天类型和 id（* 表示任意）。
 func ParseChat(s string) (chatType, chatID string, err error) {
 	if s == "*" {
@@ -167,9 +187,9 @@ func ParseChat(s string) (chatType, chatID string, err error) {
 		return "", "", fmt.Errorf("聊天 %q 的写法不对，应该像 group:123456 或 private:*", s)
 	}
 	switch t {
-	case "group", "private", "channel":
+	case "group", "private", "channel", "thread":
 	default:
-		return "", "", fmt.Errorf("聊天 %q 的类型只能是 group、private 或 channel", s)
+		return "", "", fmt.Errorf("聊天 %q 的类型只能是 group、private、channel 或 thread", s)
 	}
 	return t, id, nil
 }

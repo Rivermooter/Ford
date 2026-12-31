@@ -1,4 +1,5 @@
-// ford 是 Rivermooter 的消息中转平台：一头用 OneBot 接 QQ，一头用 Rune 协议接 bot。
+// ford 是 Rivermooter 的消息中转平台：一头等各平台的接入端（如 ford-onebot）连上来，
+// 一头用 Rune 协议接 bot。
 package main
 
 import (
@@ -7,7 +8,6 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -17,7 +17,6 @@ import (
 	"github.com/Rivermooter/Ford/config"
 	"github.com/Rivermooter/Ford/files"
 	"github.com/Rivermooter/Ford/hub"
-	"github.com/Rivermooter/Ford/onebot"
 	"github.com/Rivermooter/Ford/store"
 )
 
@@ -65,19 +64,8 @@ func run(cfgPath, listen string, logger *slog.Logger) error {
 
 	mux := http.NewServeMux()
 	mux.Handle("/", h.Handler())
-	for _, o := range cfg.OneBot {
-		tok, err := config.Token(o.TokenEnv)
-		if err != nil {
-			return fmt.Errorf("onebot %s: %w", o.Account, err)
-		}
-		if tok == "" && !isLoopback(cfg.Listen) {
-			logger.Warn("OneBot 没设 access_token，又不是只监听本机；任何人都能冒充这个 QQ 号连上来", "account", o.Account)
-		}
-		mux.Handle(o.Path, &onebot.Adapter{
-			Account: o.Account, SelfID: o.SelfID, Token: tok, Hub: h, Logger: logger,
-			Conv: &onebot.Converter{Account: o.Account, SelfID: o.SelfID, Files: fd, Store: st, AllowLocal: o.AllowLocalFiles},
-		})
-		logger.Info("等 QQ 号连上来", "account", o.Account, "path", o.Path)
+	for _, a := range cfg.Adapters {
+		logger.Info("等接入端连上来", "adapter", a.Name, "platform", a.Platform, "accounts", a.Accounts)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -92,7 +80,7 @@ func run(cfgPath, listen string, logger *slog.Logger) error {
 	srv := &http.Server{Addr: cfg.Listen, Handler: mux, ReadHeaderTimeout: 15 * time.Second}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
-	logger.Info("ford 已启动", "listen", cfg.Listen, "bots", len(cfg.Bots), "qq", len(cfg.OneBot))
+	logger.Info("ford 已启动", "listen", cfg.Listen, "bots", len(cfg.Bots), "adapters", len(cfg.Adapters))
 
 	select {
 	case err := <-errc:
@@ -106,12 +94,4 @@ func run(cfgPath, listen string, logger *slog.Logger) error {
 		return err
 	}
 	return nil
-}
-
-func isLoopback(addr string) bool {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return false
-	}
-	return host == "localhost" || net.ParseIP(host).IsLoopback()
 }

@@ -4,9 +4,7 @@ package files
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"errors"
-	"fmt"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
@@ -14,7 +12,6 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,8 +31,7 @@ var ErrTooLarge = errors.New("文件太大")
 type Dir struct {
 	Root    string
 	Store   *store.Store
-	MaxSize int64        // 单个文件上限，默认 100 MB
-	Client  *http.Client // 下载用，默认 2 分钟超时
+	MaxSize int64 // 单个文件上限，默认 100 MB
 	// FFmpeg 是 ffmpeg 的路径；为空时自动在 PATH 里找，找不到就不转码。
 	FFmpeg string
 }
@@ -50,19 +46,12 @@ func (d *Dir) maxSize() int64 {
 	return d.MaxSize
 }
 
-func (d *Dir) client() *http.Client {
-	if d.Client != nil {
-		return d.Client
-	}
-	return &http.Client{Timeout: 2 * time.Minute}
-}
-
 // Meta 是保存文件时已知的信息。
 type Meta struct {
 	Kind  string // image voice video file；决定要不要算宽高、转码
 	Name  string
 	Mime  string // 平台给的格式，可以为空
-	Owner string // 上传它的 bot
+	Owner string // 上传它的 bot 名，或接入端的 "adapter:<名字>"
 }
 
 // Save 把内容存成一个文件并记到库里，返回 Rune 的 file 对象。
@@ -190,58 +179,6 @@ func wavDuration(path string) int64 {
 		return 0
 	}
 	return (st.Size() - 44) * 1000 / byteRate
-}
-
-// Fetch 按平台给的地址取文件内容：http(s)://、base64://，以及允许时的 file://。
-func (d *Dir) Fetch(ctx context.Context, src string, allowLocal bool) (io.ReadCloser, error) {
-	switch {
-	case strings.HasPrefix(src, "base64://"):
-		b, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(src, "base64://"))
-		if err != nil {
-			return nil, fmt.Errorf("base64 解不开: %w", err)
-		}
-		return io.NopCloser(bytes.NewReader(b)), nil
-	case strings.HasPrefix(src, "http://"), strings.HasPrefix(src, "https://"):
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, src, nil)
-		if err != nil {
-			return nil, err
-		}
-		resp, err := d.client().Do(req)
-		if err != nil {
-			return nil, err
-		}
-		if resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
-			return nil, fmt.Errorf("下载 %s 失败: %s", redact(src), resp.Status)
-		}
-		if resp.ContentLength > d.maxSize() {
-			resp.Body.Close()
-			return nil, ErrTooLarge
-		}
-		return resp.Body, nil
-	case strings.HasPrefix(src, "file://"):
-		if !allowLocal {
-			return nil, errors.New("没有允许读本地文件（allow_local_files）")
-		}
-		u, err := url.Parse(src)
-		if err != nil {
-			return nil, err
-		}
-		return os.Open(u.Path)
-	default:
-		return nil, fmt.Errorf("不认识的文件地址: %q", redact(src))
-	}
-}
-
-// redact 去掉地址里的查询串，免得把签名写进日志。
-func redact(s string) string {
-	if i := strings.IndexAny(s, "?#"); i >= 0 {
-		return s[:i] + "?…"
-	}
-	if len(s) > 80 {
-		return s[:80] + "…"
-	}
-	return s
 }
 
 // Open 打开一个文件。

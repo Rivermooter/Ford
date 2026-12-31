@@ -1,7 +1,7 @@
 // fakeqq 假装是一个 OneBot 实现（比如 NapCat），用反向 WebSocket 连 Ford。
 // 在终端里打字就是群里有人发消息；Ford 让它发的消息会打印出来。
 //
-//	go run ./cmd/fakeqq -url ws://127.0.0.1:8765/onebot/main -self 20000 -group 100
+//	go run ./cmd/fakeqq -url ws://127.0.0.1:8766/onebot/main -self 20000 -group 100
 //
 // 以 "@ " 开头的行会 @ 机器人。
 package main
@@ -23,7 +23,7 @@ import (
 )
 
 func main() {
-	url := flag.String("url", "ws://127.0.0.1:8765/onebot/main", "Ford 给这个 QQ 号开的地址")
+	url := flag.String("url", "ws://127.0.0.1:8766/onebot/main", "ford-onebot 给这个 QQ 号开的地址")
 	token := flag.String("token", os.Getenv("FAKEQQ_TOKEN"), "access_token")
 	self := flag.Int64("self", 20000, "机器人自己的 QQ 号")
 	group := flag.Int64("group", 100, "群号")

@@ -62,21 +62,10 @@ func (h *Hub) Do(ctx context.Context, botName, echo, action string, params json.
 }
 
 func resultFrame(echo string, data any, err *Error) runeproto.Frame {
-	f := runeproto.Frame{Op: runeproto.OpResult, Echo: echo}
 	if err != nil {
-		f.Code, f.ErrorMsg = err.Code, err.Msg
-		return f
+		return runeproto.ResultFrame(echo, nil, err)
 	}
-	f.OK = true
-	if data != nil {
-		b, merr := json.Marshal(data)
-		if merr != nil {
-			f.OK, f.Code, f.ErrorMsg = false, CodeInternal, merr.Error()
-			return f
-		}
-		f.Data = b
-	}
-	return f
+	return runeproto.ResultFrame(echo, data, nil)
 }
 
 func (h *Hub) do(ctx context.Context, botName, echo, action string, params json.RawMessage) runeproto.Frame {
@@ -138,10 +127,16 @@ func (h *Hub) sendMessage(ctx context.Context, b *bot, p runeproto.SendMessagePa
 	if len(p.Parts) == 0 {
 		return nil, Errorf(CodeBadParams, "parts 不能为空")
 	}
-	if !b.allows(p.Platform, p.Account, p.ChatType, p.ChatID) {
+	p.ReplyToMessageID = "" // 只认 Ford 自己查出来的
+	if p.ChatParent == "" {
+		// bot 没带上一层空间时，按这个聊天以前的消息补上
+		if parent, err := h.Store.ChatParent(ctx, p.Platform, p.Account, p.ChatType, p.ChatID); err == nil {
+			p.ChatParent = parent
+		}
+	}
+	if !b.allows(chatAddr{p.Platform, p.Account, p.ChatType, p.ChatID, p.ChatParent}) {
 		return nil, Errorf(CodeForbidden, "路由不让这个 bot 往 %s:%s 发消息", p.ChatType, p.ChatID)
 	}
-	out := OutMessage{SendMessageParams: p, Files: map[string]store.FileRecord{}}
 	if p.ReplyTo != "" {
 		ref, err := h.Store.Message(ctx, p.ReplyTo)
 		if errors.Is(err, store.ErrNotFound) {
@@ -152,8 +147,9 @@ func (h *Hub) sendMessage(ctx context.Context, b *bot, p runeproto.SendMessagePa
 		if ref.Platform != p.Platform || ref.Account != p.Account || ref.ChatID != p.ChatID {
 			return nil, Errorf(CodeBadParams, "要回复的消息不在这个聊天里")
 		}
-		out.ReplyToPlatformID = ref.MessageID
+		p.ReplyToMessageID = ref.MessageID
 	}
+	out := OutMessage{SendMessageParams: p, Files: map[string]store.FileRecord{}}
 	for i, part := range p.Parts {
 		switch part.Type {
 		case runeproto.PartText, runeproto.PartMention, runeproto.PartFace:
@@ -166,7 +162,7 @@ func (h *Hub) sendMessage(ctx context.Context, b *bot, p runeproto.SendMessagePa
 				return nil, err
 			}
 			out.Files[rec.ID] = rec
-			p.Parts[i].File = &rec.File // 存库时带上完整的文件信息
+			p.Parts[i].File = &rec.File // 发给平台、存库时都带上完整的文件信息
 		default:
 			return nil, Errorf(CodeBadParams, "第 %d 段的类型 %q 不能发", i+1, part.Type)
 		}
@@ -188,8 +184,8 @@ func (h *Hub) sendMessage(ctx context.Context, b *bot, p runeproto.SendMessagePa
 	// 把发出去的这条也存下来，get_history 能看到 bot 自己说过的话
 	m := runeproto.Message{
 		ID: ulid.New(), Type: runeproto.TypeMessageCreated, Time: time.Now().UnixMilli(),
-		Platform: p.Platform, Account: p.Account, ChatType: p.ChatType, ChatID: p.ChatID,
-		SenderID: p.Account, SenderName: b.name, MessageID: platformID, ReplyTo: p.ReplyTo,
+		Platform: p.Platform, Account: p.Account, ChatType: p.ChatType, ChatID: p.ChatID, ChatParent: p.ChatParent,
+		SenderID: p.Account, SenderName: b.name, MessageID: platformID, ReplyTo: p.ReplyTo, ReplyToMessageID: p.ReplyToMessageID,
 		Parts: p.Parts, Text: RenderText(p.Parts),
 	}
 	for _, part := range p.Parts {
@@ -214,7 +210,7 @@ func (h *Hub) getMessage(ctx context.Context, b *bot, p runeproto.GetMessagePara
 	} else if err != nil {
 		return nil, err
 	}
-	if !b.allows(m.Platform, m.Account, m.ChatType, m.ChatID) {
+	if !b.allows(addrOf(m)) {
 		return nil, Errorf(CodeForbidden, "这条消息所在的聊天不归这个 bot")
 	}
 	return m.ForBot(0), nil
@@ -234,7 +230,7 @@ func (h *Hub) getHistory(ctx context.Context, b *bot, p runeproto.GetHistoryPara
 	}
 	var allowed []store.Chat
 	for _, c := range chats {
-		if b.allows(c.Platform, c.Account, c.ChatType, c.ChatID) {
+		if b.allows(chatAddr{c.Platform, c.Account, c.ChatType, c.ChatID, c.ChatParent}) {
 			allowed = append(allowed, c)
 		}
 	}
@@ -276,7 +272,7 @@ func (h *Hub) canReadFile(ctx context.Context, botName, id string) (store.FileRe
 			h.mu.Lock()
 			b := h.bots[botName]
 			h.mu.Unlock()
-			if b != nil && b.allows(m.Platform, m.Account, m.ChatType, m.ChatID) {
+			if b != nil && b.allows(addrOf(m)) {
 				return rec, nil
 			}
 		}

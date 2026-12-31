@@ -166,7 +166,7 @@ func TestRoutingReplayAndActions(t *testing.T) {
 	h, srv, sender := setup(t)
 
 	// 连上之前来的消息也要补推
-	first, _ := h.Ingest(ctx, msg("group", "100", "早上好", "p1"))
+	first, _, _ := h.Ingest(ctx, msg("group", "100", "早上好", "p1"))
 	h.Ingest(ctx, msg("group", "999", "别的群", "p2")) // 不在路由里
 	h.Ingest(ctx, msg("group", "100", "早上好", "p1")) // 重复上报
 
@@ -198,7 +198,7 @@ func TestRoutingReplayAndActions(t *testing.T) {
 	if res.MessageID != "qq_1" || res.ID == "" {
 		t.Fatalf("返回值不对: %+v", res)
 	}
-	if sender.sent[0].ReplyToPlatformID != "p1" {
+	if sender.sent[0].ReplyToMessageID != "p1" {
 		t.Fatalf("回复没换成平台 id: %+v", sender.sent[0])
 	}
 
@@ -382,5 +382,39 @@ func TestRenderText(t *testing.T) {
 	}
 	if got := hub.RenderText(parts); got != "@会议助手 看下这张图 [图片] [语音: 明天下午三点开会]" {
 		t.Fatalf("文字不对: %q", got)
+	}
+}
+
+// thread 聊天和 chat_parent：路由按上一层空间过滤，发消息时 Ford 补上 chat_parent。
+func TestThreadAndParent(t *testing.T) {
+	ctx := context.Background()
+	h, srv, _ := setup(t)
+	if err := h.AddBot("guild", "token-guild-789", []config.Route{{Platform: "discord", Parents: []string{"g1"}}}); err != nil {
+		t.Fatal(err)
+	}
+	ds := &fakeSender{}
+	h.Register("discord", "dc", ds)
+	m := runeproto.Message{Platform: "discord", Account: "dc", ChatType: runeproto.ChatThread, ChatID: "t42",
+		ChatParent: "g1", SenderID: "u1", MessageID: "d1", Parts: []runeproto.Part{{Type: runeproto.PartText, Text: "帖子里"}}}
+	h.Ingest(ctx, m)
+	m.ChatParent, m.ChatID, m.MessageID = "g2", "t43", "d2"
+	h.Ingest(ctx, m) // 别的服务器，不该推
+
+	bot, _ := dial(t, srv, "token-guild-789", 0)
+	ev := bot.event()
+	if ev.ChatType != "thread" || ev.ChatParent != "g1" || ev.ChatID != "t42" {
+		t.Fatalf("事件不对: %+v", ev)
+	}
+	// 不带 chat_parent 发回帖子里：Ford 按记录补上，路由放行
+	r := bot.action("t-1", runeproto.ActionSendMessage, runeproto.SendMessageParams{Platform: "discord", Account: "dc",
+		ChatType: "thread", ChatID: "t42", ReplyTo: ev.ID, Parts: []runeproto.Part{{Type: runeproto.PartText, Text: "好"}}})
+	if !r.OK || len(ds.sent) != 1 || ds.sent[0].ChatParent != "g1" || ds.sent[0].ReplyToMessageID != "d1" {
+		t.Fatalf("发到帖子不对: %+v %+v", r, ds.sent)
+	}
+	// 别的服务器的帖子不让发
+	r = bot.action("t-2", runeproto.ActionSendMessage, runeproto.SendMessageParams{Platform: "discord", Account: "dc",
+		ChatType: "thread", ChatID: "t43", Parts: []runeproto.Part{{Type: runeproto.PartText, Text: "好"}}})
+	if r.OK || r.Code != hub.CodeForbidden {
+		t.Fatalf("别的服务器应该被拒: %+v", r)
 	}
 }

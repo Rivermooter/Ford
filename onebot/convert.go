@@ -4,15 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	runeproto "github.com/Rivermooter/Rune/runeproto"
 
-	"github.com/Rivermooter/Ford/files"
-	"github.com/Rivermooter/Ford/hub"
-	"github.com/Rivermooter/Ford/store"
+	"github.com/Rivermooter/Ford/adapter"
 )
 
 // Platform 是 Rune 里 QQ 的平台名。
@@ -38,13 +38,17 @@ type Event struct {
 	NoticeType    string `json:"notice_type"`
 }
 
-// Converter 把 OneBot 消息事件换成 Rune 消息：下载媒体、把 @ 和回复换成 Rune 的写法。
+// UploadFunc 把一个文件传给 Ford，返回 Rune 的 file 对象。adapter.Client.Upload 就是一个。
+type UploadFunc func(ctx context.Context, kind, name, mime string, r io.Reader) (runeproto.File, error)
+
+// Converter 把 OneBot 消息事件换成 Rune 消息：下载媒体传给 Ford、把 @ 和回复换成 Rune 的写法。
 type Converter struct {
 	Account    string
 	SelfID     string
-	Files      *files.Dir
-	Store      *store.Store
-	AllowLocal bool
+	Upload     UploadFunc   // 为空时媒体只留文字占位
+	HTTP       *http.Client // 下载媒体用，默认 2 分钟超时
+	MaxSize    int64        // 单个媒体上限，默认 100 MB；超过的不下载
+	AllowLocal bool         // 允许读 file:// 和本地路径（OneBot 实现和接入端在同一台机器时）
 }
 
 // Convert 转换一条消息事件。返回 ok=false 表示这种消息不收（比如频道消息）。
@@ -107,9 +111,7 @@ func (c *Converter) Convert(ctx context.Context, raw []byte, ev Event) (runeprot
 			m.Mentions = append(m.Mentions, p.UserID)
 			m.Parts = append(m.Parts, p)
 		case "reply":
-			if ref, err := c.Store.FindByPlatformID(ctx, Platform, c.Account, m.ChatType, m.ChatID, s.Str("id")); err == nil {
-				m.ReplyTo = ref.ID
-			}
+			m.ReplyToMessageID = s.Str("id") // Ford 会换成它自己的 id 填进 reply_to
 		case "face":
 			m.Parts = append(m.Parts, runeproto.Part{Type: runeproto.PartFace, Text: "[表情:" + s.Str("id") + "]"})
 		case "mface":
@@ -129,7 +131,6 @@ func (c *Converter) Convert(ctx context.Context, raw []byte, ev Event) (runeprot
 	if m.Parts == nil {
 		m.Parts = []runeproto.Part{}
 	}
-	m.Text = hub.RenderText(m.Parts)
 	return m, true, nil
 }
 
@@ -140,7 +141,7 @@ func orDefault(s, d string) string {
 	return s
 }
 
-// media 下载一个媒体段存进 Ford。取不到时退成一个文字占位，消息照样收。
+// media 下载一个媒体段传给 Ford。取不到时退成一个文字占位，消息照样收。
 func (c *Converter) media(ctx context.Context, s Segment, kind, label string) runeproto.Part {
 	name := s.Str("name")
 	if name == "" && kind == runeproto.PartFile {
@@ -163,25 +164,35 @@ func (c *Converter) media(ctx context.Context, s Segment, kind, label string) ru
 	if name != "" && kind == runeproto.PartFile {
 		fallback.Text = "[文件: " + name + "]"
 	}
-	if src == "" {
+	if src == "" || c.Upload == nil {
 		return fallback
 	}
 	dctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	r, err := c.Files.Fetch(dctx, src, c.AllowLocal)
+	r, err := fetch(dctx, c.HTTP, src, c.AllowLocal, c.maxSize())
+	if errors.Is(err, adapter.ErrTooLarge) {
+		fallback.Text = "[" + label + "：太大，没有保存]"
+		return fallback
+	}
 	if err != nil {
 		return fallback
 	}
 	defer r.Close()
-	f, err := c.Files.Save(dctx, r, files.Meta{Kind: kind, Name: name})
+	f, err := c.Upload(dctx, kind, name, "", io.LimitReader(r, c.maxSize()+1))
 	if err != nil {
-		if !errors.Is(err, files.ErrTooLarge) {
-			return fallback
+		if errors.Is(err, adapter.ErrTooLarge) {
+			fallback.Text = "[" + label + "：太大，没有保存]"
 		}
-		fallback.Text = "[" + label + "：太大，没有保存]"
 		return fallback
 	}
 	return runeproto.Part{Type: kind, File: &f}
+}
+
+func (c *Converter) maxSize() int64 {
+	if c.MaxSize <= 0 {
+		return 100 << 20
+	}
+	return c.MaxSize
 }
 
 func unsupportedText(s Segment) string {
@@ -220,10 +231,11 @@ func unsupportedText(s Segment) string {
 }
 
 // toSegments 把要发的 Rune 消息换成 OneBot 消息段。媒体用 base64:// 直接带上，不需要两边共享目录。
-func toSegments(m hub.OutMessage, account string, read func(store.FileRecord) ([]byte, error)) ([]Segment, error) {
+// read 按 file id 取文件内容（从 Ford 下载）。
+func toSegments(m runeproto.SendMessageParams, account string, read func(id string) ([]byte, error)) ([]Segment, error) {
 	var segs []Segment
-	if m.ReplyToPlatformID != "" {
-		segs = append(segs, Segment{Type: "reply", Data: map[string]any{"id": m.ReplyToPlatformID}})
+	if m.ReplyToMessageID != "" {
+		segs = append(segs, Segment{Type: "reply", Data: map[string]any{"id": m.ReplyToMessageID}})
 	}
 	for _, p := range m.Parts {
 		switch p.Type {
@@ -235,7 +247,7 @@ func toSegments(m hub.OutMessage, account string, read func(store.FileRecord) ([
 			}
 			if p.UserID != "all" {
 				if _, err := strconv.ParseInt(p.UserID, 10, 64); err != nil {
-					return nil, hub.Errorf(hub.CodeBadParams, "QQ 的 @ 要填 QQ 号或 all，收到 %q", p.UserID)
+					return nil, runeproto.Errorf(runeproto.CodeBadParams, "QQ 的 @ 要填 QQ 号或 all，收到 %q", p.UserID)
 				}
 			}
 			segs = append(segs, Segment{Type: "at", Data: map[string]any{"qq": p.UserID}})
@@ -246,17 +258,19 @@ func toSegments(m hub.OutMessage, account string, read func(store.FileRecord) ([
 				segs = append(segs, Segment{Type: "text", Data: map[string]any{"text": p.Text}})
 			}
 		case runeproto.PartImage, runeproto.PartVoice, runeproto.PartVideo:
-			rec := m.Files[p.File.ID]
-			b, err := read(rec)
+			if p.File == nil {
+				return nil, runeproto.Errorf(runeproto.CodeBadParams, "%s 段没有 file", p.Type)
+			}
+			b, err := read(p.File.ID)
 			if err != nil {
-				return nil, hub.Errorf(hub.CodeNotFound, "文件 %s 读不了: %v", rec.ID, err)
+				return nil, runeproto.Errorf(runeproto.CodeNotFound, "文件 %s 读不了: %v", p.File.ID, err)
 			}
 			typ := map[string]string{runeproto.PartImage: "image", runeproto.PartVoice: "record", runeproto.PartVideo: "video"}[p.Type]
 			segs = append(segs, Segment{Type: typ, Data: map[string]any{"file": "base64://" + b64(b)}})
 		case runeproto.PartFile:
-			return nil, hub.Errorf(hub.CodeUnsupported, "QQ 这边暂时只能发文字、@、表情、图片、语音、视频，文件还不行")
+			return nil, runeproto.Errorf(runeproto.CodeUnsupported, "QQ 这边暂时只能发文字、@、表情、图片、语音、视频，文件还不行")
 		default:
-			return nil, hub.Errorf(hub.CodeBadParams, "不能发 %s 类型的段", p.Type)
+			return nil, runeproto.Errorf(runeproto.CodeBadParams, "不能发 %s 类型的段", p.Type)
 		}
 	}
 	return segs, nil
