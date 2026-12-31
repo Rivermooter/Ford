@@ -120,6 +120,10 @@ func Open(path string) (*Store, error) {
 			}
 		}
 	}
+	if err := initSearch(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("初始化消息索引: %w", err)
+	}
 	return &Store{db: db}, nil
 }
 

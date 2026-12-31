@@ -67,7 +67,9 @@ token 不写在配置文件里，只写环境变量名。
 | `GET /v1/files/{id}` | 两边 | 下载文件；加 `?meta=1` 只返回文件信息 |
 | `GET /healthz` | | 健康检查 |
 
-bot 在 WebSocket 上的动作：`send_message`、`get_message`、`get_history`。Ford 发给接入端的动作只有 `send_message`。
+bot 在 WebSocket 上的动作：`send_message`、`get_message`、`get_history`、`search_messages`。Ford 发给接入端的动作只有 `send_message`。
+
+`search_messages` 按完整会话地址和 `chat_parent` 检索，可组合正文关键词、时间范围、发送人和消息段类型。短词（少于三个字符）在会话内查子串，长词走 SQLite FTS5 trigram 索引。首次启动会给旧消息建索引，数据量大时请预留时间和磁盘空间。继续使用纯 Go SQLite，构建不需要 CGO。
 
 文件谁能取：上传者自己；bot 还能取 Ford 推给过它的消息里的文件、它的路由能看到的聊天里的文件；接入端还能取 Ford 让它发的消息里的文件（10 分钟内）。接入端推来的消息里只能带它自己上传的文件。
 

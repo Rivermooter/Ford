@@ -21,7 +21,7 @@ var running sync.Map // key -> chan struct{}
 // echo 是幂等键：24 小时内同一个 bot 用同一个 echo 再发，直接返回上次的结果。
 // 可以重试的失败不记下来，重发时会真的再做一次。
 func (h *Hub) Do(ctx context.Context, botName, echo, action string, params json.RawMessage) runeproto.Frame {
-	if echo == "" {
+	if echo == "" || action == "search_messages" {
 		return h.do(ctx, botName, echo, action, params)
 	}
 	key := botName + "\x00" + echo
@@ -80,6 +80,11 @@ func (h *Hub) do(ctx context.Context, botName, echo, action string, params json.
 		err  error
 	)
 	switch action {
+	case "search_messages":
+		var p store.SearchParams
+		if err = decode(params, &p); err == nil {
+			data, err = h.searchMessages(ctx, b, p)
+		}
 	case runeproto.ActionSendMessage:
 		var p runeproto.SendMessageParams
 		if err = decode(params, &p); err == nil {
@@ -108,6 +113,23 @@ func (h *Hub) do(ctx context.Context, botName, echo, action string, params json.
 		return resultFrame(echo, nil, e)
 	}
 	return resultFrame(echo, data, nil)
+}
+
+func (h *Hub) searchMessages(ctx context.Context, b *bot, p store.SearchParams) (any, error) {
+	if p.Platform == "" || p.Account == "" || p.ChatType == "" || p.ChatID == "" {
+		return nil, Errorf(CodeBadParams, "必须指定完整会话地址")
+	}
+	if !b.allows(chatAddr{p.Platform, p.Account, p.ChatType, p.ChatID, p.ChatParent}) {
+		return nil, Errorf(CodeForbidden, "不允许查询这个会话")
+	}
+	if p.Since < 0 || p.Until < 0 || (p.Until != 0 && p.Since >= p.Until) || p.Limit < 0 || len(p.Query) > 1024 || len(strings.Fields(p.Query)) > 16 || strings.ContainsRune(p.Query, 0) {
+		return nil, Errorf(CodeBadParams, "时间、条数或关键词不合法")
+	}
+	if p.Limit == 0 {
+		p.Limit = 20
+	}
+	p.Limit = min(p.Limit, 100)
+	return h.Store.Search(ctx, p)
 }
 
 func decode(raw json.RawMessage, v any) error {
