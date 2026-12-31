@@ -1,4 +1,4 @@
-// ford 是 Rivermooter 的消息中转平台：一头等各平台的接入端（如 ford-onebot）连上来，
+// ford 是 Rivermooter 的消息中转平台：一头等各平台的接入端（如 Ford-QQ 的 ford-qq）连上来，
 // 一头用 Rune 协议接 bot。
 package main
 

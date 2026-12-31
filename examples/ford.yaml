@@ -6,10 +6,10 @@ files: files
 # keep_days: 30               # 消息和文件留多久，填 -1 表示一直留
 # max_file_mb: 100
 
-# 接入端：每个平台一个独立的小程序，装在哪台机器都行，用 WebSocket 连到 /v1/adapter
+# 接入端：每个平台一个独立的小程序（Ford-QQ、Ford-WeChat……），装在哪台机器都行，用 WebSocket 连到 /v1/adapter
 adapters:
   - name: qq                  # 接入端的名字
-    token_env: QQ_ADAPTER_TOKEN   # ford-onebot 那边 ford.token_env 指向的值要和这个一样
+    token_env: QQ_ADAPTER_TOKEN   # ford-qq 那边 ford.token_env 指向的值要和这个一样
     platform: qq
     accounts: [main]          # 它管的号，名字由你定，bot 发消息时填这个
 

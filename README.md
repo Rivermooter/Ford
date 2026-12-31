@@ -3,13 +3,13 @@
 Ford 是 [Rivermooter](https://github.com/Rivermooter/Rivermooter) 的消息中转平台，也就是主消息通道。它一头等各个平台的**接入端**连上来，一头用 [Rune 协议](https://github.com/Rivermooter/Rune) 接 bot（比如 [Warden](https://github.com/Rivermooter/Warden)）。
 
 ```
-QQ ── NapCat ──▶ ford-onebot ─┐
-微信 ─────────▶ 微信接入端 ───┼─WS /v1/adapter─▶ Ford ◀─WS /v1/ws─ Warden bot
-Discord ──────▶ Discord 接入端┘                   │
-                                              SQLite + 文件目录
+QQ ── NapCat ──▶ Ford-QQ ──────┐
+微信 ─────────▶ Ford-WeChat ───┼─WS /v1/adapter─▶ Ford ◀─WS /v1/ws─ Warden bot
+Discord ──────▶ Ford-Discord ──┘                   │
+                                               SQLite + 文件目录
 ```
 
-接入端是单独的小程序，装在哪台机器都行，只要能连到 Ford。它只做两件事：把平台上收到的消息推给 Ford，按 Ford 的要求把消息发到平台上。这一版带了 QQ 的接入端 `ford-onebot`；写别的平台的接入端用 `adapter` 包，接口见 Rune 规范的“接入端接口”一节。
+接入端按平台分开，每个平台一个单独的小程序、一个单独的仓库，命名为 Ford-<平台>：QQ 的是 [Ford-QQ](https://github.com/Rivermooter/Ford-QQ)（程序 `ford-qq`），以后有 Ford-WeChat、Ford-Discord 等。接入端装在哪台机器都行，只要能连到 Ford；它只做两件事：把平台上收到的消息推给 Ford，按 Ford 的要求把消息发到平台上。写新接入端用 Rune 仓库的 [adapter](https://github.com/Rivermooter/Rune/tree/main/adapter) 包，接口见 Rune 规范的“接入端怎么连 Ford”一节。Ford 本身不含任何平台的代码。
 
 Ford 负责的事：
 
@@ -25,20 +25,14 @@ Ford 负责的事：
 
 ```sh
 go build -o ford ./cmd/ford
-go build -o ford-onebot ./cmd/ford-onebot
 export QQ_ADAPTER_TOKEN=至少8位的随机串 HELPER_TOKEN=另一个随机串 MEETING_TOKEN=再一个随机串
 ./ford -config examples/ford.yaml
-# QQ 接入端，可以在别的机器上跑，改 examples/onebot.yaml 里的 ford.url 即可
-export ONEBOT_TOKEN=和 NapCat 里设的一样
-./ford-onebot -config examples/onebot.yaml
 ```
 
 然后：
 
-1. 让 NapCat 或 Lagrange 用反向 WebSocket 连 `ws://127.0.0.1:8766/onebot/main`，见 [docs/onebot.md](docs/onebot.md)。
+1. 装要用的接入端，比如 QQ 就按 [Ford-QQ](https://github.com/Rivermooter/Ford-QQ) 的说明起 `ford-qq`，它的 `ford.token_env` 指向和 `QQ_ADAPTER_TOKEN` 一样的值。不想登录 QQ 时，Ford-QQ 里的 `fakeqq` 可以在终端里假装群聊。
 2. Warden 的配置里 `ford.url` 填 `ws://127.0.0.1:8765/v1/ws`，`ford.token_env` 指向和 `HELPER_TOKEN` 一样的值。
-
-不想登录 QQ 时，用 `cmd/fakeqq` 在终端里假装群聊，见 [docs/onebot.md](docs/onebot.md#本地试)。
 
 ## 配置
 
@@ -96,11 +90,9 @@ bot 在 WebSocket 上的动作：`send_message`、`get_message`、`get_history`�
 
 ## 这一版还没做
 
-- 接入端只写了 QQ（OneBot v11）；微信、Discord 等按 `adapter` 包再写一个小程序即可。
+- 接入端只写了 Ford-QQ；Ford-WeChat、Ford-Discord 等按 Rune 的 `adapter` 包各建一个仓库写。
 - 接入端只能推新消息（message.created），撤回、编辑、通知还没定。
-- QQ 只收群消息和私聊，不收通知、好友请求、频道。
-- 不能往 QQ 发文件（图片、语音、视频可以）。
-- QQ 语音是 SILK 格式，没有转码，也还没有语音转文字。
+- 语音转文字还没有做。
 - 单机 SQLite，一个 Ford 进程。
 
 ## 开发
@@ -114,14 +106,10 @@ go test -race ./...
 | 目录 | 内容 |
 | --- | --- |
 | `cmd/ford` | 主程序 |
-| `cmd/ford-onebot` | QQ 接入端 |
-| `cmd/fakeqq` | 假 QQ 客户端，本地调试用 |
 | `config` | 配置文件 |
 | `store` | SQLite：消息、每个 bot 的序号、文件、去重表 |
 | `files` | 文件存储、识别类型、读宽高、语音转码 |
 | `hub` | Rune 服务端：bot 和接入端的连接、补推、路由、动作、HTTP 文件接口 |
-| `adapter` | 写接入端用的 Go 包：连 Ford、断线重连、推消息、传文件 |
-| `onebot` | OneBot v11 转换和收发，`ford-onebot` 用它 |
 
 ## 许可
 

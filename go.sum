@@ -1,5 +1,5 @@
-github.com/Rivermooter/Rune v0.0.0-20261231042007-40e96586f551 h1:a5EOirW04NVrsKwpMv63KydakjBu23SbQqXpz9HijbA=
-github.com/Rivermooter/Rune v0.0.0-20261231042007-40e96586f551/go.mod h1:051ft+culUJr034anw9Q8YKuHbvGMFZx3yjR14/jG5k=
+github.com/Rivermooter/Rune v0.0.0-20261231043951-7fc88e8b4bcf h1:r1mTLmkhUro3V0R3W02/VJTApzDl9RmaUWJyD5GbtPA=
+github.com/Rivermooter/Rune v0.0.0-20261231043951-7fc88e8b4bcf/go.mod h1:AD5/hRE36pWDs8b56AtEZHtEaZV3OIhOWOR2B9cFWe8=
 github.com/coder/websocket v1.8.17 h1:nA5x7JVYEZI8GU0EG97skw9fhLA7pmsODOSM8En1JdU=
 github.com/coder/websocket v1.8.17/go.mod h1:slZlZ2RCpBuY7SoXP2ua+STdhFHqyi8S9HbNrP06H18=
 github.com/dustin/go-humanize v1.1.0 h1:dbKTrvD0klcbBV/h4AWJdMuZogJACoMlvWIWZ5b2xWg=
