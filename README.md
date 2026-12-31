@@ -5,13 +5,13 @@
 Ford 是 [Rivermooter](https://github.com/Rivermooter/Rivermooter) 的消息中转平台，也就是主消息通道。它一头等各个平台的**接入端**连上来，一头用 [Rune 协议](https://github.com/Rivermooter/Rune) 接 bot（比如 [Warden](https://github.com/Rivermooter/Warden)）。
 
 ```
-QQ ── NapCat ──▶ Ford-QQ ──────┐
+QQ 官方机器人 ─▶ Ford-QQ ──────┐
 微信 ─────────▶ Ford-WeChat ───┼─WS /v1/adapter─▶ Ford ◀─WS /v1/ws─ Warden bot
 Discord ──────▶ Ford-Discord ──┘                   │
                                                SQLite + 文件目录
 ```
 
-接入端按平台分开，每个平台一个单独的小程序、一个单独的仓库，命名为 Ford-<平台>：QQ 的是 [Ford-QQ](https://github.com/Rivermooter/Ford-QQ)（程序 `ford-qq`），以后有 Ford-WeChat、Ford-Discord 等。接入端装在哪台机器都行，只要能连到 Ford；它只做两件事：把平台上收到的消息推给 Ford，按 Ford 的要求把消息发到平台上。写新接入端用 Rune 仓库的 [adapter](https://github.com/Rivermooter/Rune/tree/main/adapter) 包，接口见 Rune 规范的“接入端怎么连 Ford”一节。Ford 本身不含任何平台的代码。
+默认接入端按平台命名为 `Ford-<平台>`：QQ 官方机器人用 [Ford-QQ](https://github.com/Rivermooter/Ford-QQ)（程序 `ford-qq`），以后有 Ford-WeChat、Ford-Discord 等。接入端装在哪台机器都行，只要能连到 Ford；它只做两件事：把平台上收到的消息推给 Ford，按 Ford 的要求把消息发到平台上。写新接入端用 Rune 仓库的 [adapter](https://github.com/Rivermooter/Rune/tree/main/adapter) 包，接口见 Rune 规范的“接入端怎么连 Ford”一节。Ford 本身不含任何平台的代码。
 
 Ford 负责的事：
 
@@ -33,7 +33,7 @@ export QQ_ADAPTER_TOKEN=至少8位的随机串 HELPER_TOKEN=另一个随机串 M
 
 然后：
 
-1. 装要用的接入端，比如 QQ 就按 [Ford-QQ](https://github.com/Rivermooter/Ford-QQ) 的说明起 `ford-qq`，它的 `ford.token_env` 指向和 `QQ_ADAPTER_TOKEN` 一样的值。不想登录 QQ 时，Ford-QQ 里的 `fakeqq` 可以在终端里假装群聊。
+1. QQ 默认按 [Ford-QQ](https://github.com/Rivermooter/Ford-QQ) 的说明启动 `ford-qq`，两端的 `QQ_ADAPTER_TOKEN` 要一致。官方机器人路由用 OpenID，示例中的 `group:100` 是模拟群，不是官方机器人的群 ID。OneBot 和 `fakeqq` 已移至 [Ford-QQ-NapCat](https://github.com/Rivermooter/Ford-QQ-NapCat)。
 2. Warden 的配置里 `ford.url` 填 `ws://127.0.0.1:8765/v1/ws`，`ford.token_env` 指向和 `HELPER_TOKEN` 一样的值。
 
 ## 配置
@@ -92,7 +92,7 @@ bot 在 WebSocket 上的动作：`send_message`、`get_message`、`get_history`�
 
 ## 这一版还没做
 
-- 接入端只写了 Ford-QQ；Ford-WeChat、Ford-Discord 等按 Rune 的 `adapter` 包各建一个仓库写。
+- QQ 默认走官方机器人，NapCat 实现单独保留。Ford-WeChat、Ford-Discord 等可按 Rune 的 `adapter` 包各建仓库。
 - 接入端只能推新消息（message.created），撤回、编辑、通知还没定。
 - 语音转文字还没有做。
 - 单机 SQLite，一个 Ford 进程。
