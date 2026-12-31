@@ -1,5 +1,7 @@
 # Ford
 
+> 这是 [Rivermooter](https://github.com/Rivermooter/Rivermooter) 的一部分。整体架构、已定的事和待办见[交接文档](https://github.com/Rivermooter/Rivermooter/blob/main/HANDOFF.md)。
+
 Ford 是 [Rivermooter](https://github.com/Rivermooter/Rivermooter) 的消息中转平台，也就是主消息通道。它一头等各个平台的**接入端**连上来，一头用 [Rune 协议](https://github.com/Rivermooter/Rune) 接 bot（比如 [Warden](https://github.com/Rivermooter/Warden)）。
 
 ```
